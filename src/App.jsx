@@ -12,6 +12,22 @@ const categoryColors = {
   "Medical Waste": "#d81b60", "Non-Recyclable Waste": "#6d4c41",
 };
 
+// UN SDGs each waste category supports, with official SDG colours
+const SDGS = {
+  3: { name: "Good Health", color: "#4C9F38" },
+  6: { name: "Clean Water", color: "#26BDE2" },
+  11: { name: "Sustainable Cities", color: "#FD9D24" },
+  12: { name: "Responsible Consumption", color: "#BF8B2E" },
+  13: { name: "Climate Action", color: "#3F7E44" },
+  14: { name: "Life Below Water", color: "#0A97D9" },
+  15: { name: "Life on Land", color: "#56C02B" },
+};
+const categorySdgs = {
+  "Wet Waste": [12, 13, 15], "E-Waste": [12, 3, 6], "Recyclable Waste": [12, 14, 11],
+  "Dry Waste": [12, 11], "Hazardous Waste": [3, 6, 12],
+  "Medical Waste": [3, 6, 11], "Non-Recyclable Waste": [12, 11, 14],
+};
+
 const tips = [
   "Recycling one can saves energy to power a TV for 3 hours! 📺",
   "A plastic bottle takes 450 years to decompose. ♻️",
@@ -802,6 +818,18 @@ export default function App() {
                 <div style={{ background: "rgba(0,0,0,0.15)", borderRadius: 10, padding: 10 }}>
                   <p style={{ margin: 0, fontSize: 13 }}>💡 {result.tip}</p>
                 </div>
+                {categorySdgs[result.category] && (
+                  <div style={{ marginTop: 10 }}>
+                    <p style={{ margin: "0 0 6px", fontSize: 12, fontWeight: 700, opacity: 0.9 }}>🌍 Supports UN Sustainable Development Goals:</p>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {categorySdgs[result.category].map((n) => (
+                        <span key={n} style={{ background: SDGS[n].color, border: "2px solid rgba(255,255,255,0.85)", borderRadius: 8, padding: "4px 10px", fontSize: 12, fontWeight: 700, color: "white" }}>
+                          SDG {n} · {SDGS[n].name}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
             {result && result.category === "Error" && (

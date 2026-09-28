@@ -54,7 +54,7 @@ app.post("/api/classify-image", async (req, res) => {
 
   try {
     const completion = await groq.chat.completions.create({
-      model: "meta-llama/llama-4-scout-17b-16e-instruct",
+      model: "qwen/qwen3.8-27b",
       messages: [
         {
           role: "user",
@@ -125,7 +125,7 @@ app.get("/api/news", async (_req, res) => {
   const feeds = [
     { url: "https://news.mongabay.com/feed/", label: "Mongabay" },
     { url: "https://www.theguardian.com/environment/rss", label: "The Guardian" },
-    { url: "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml", label: "BBC Environment" },
+    { url: "https://grist.org/feed/", label: "Grist" },
   ];
   const items = [];
   for (const { url, label } of feeds) {
@@ -272,7 +272,7 @@ app.post("/api/classify-flower-image", async (req, res) => {
   if (!imageBase64) return res.status(400).json({ error: "No image provided" });
   try {
     const completion = await groq.chat.completions.create({
-      model: "meta-llama/llama-4-scout-17b-16e-instruct",
+      model: "qwen/qwen3.8-27b",
       messages: [{
         role: "user",
         content: [
