@@ -5,12 +5,47 @@ import cors from "cors";
 import Groq from "groq-sdk";
 import fs from "fs";
 import Parser from "rss-parser";
+import { createRequire } from "module";
+const require = createRequire(import.meta.url);
+const { createPointsEngine } = require("./rewards/pointsEngine.cjs");
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
+// ---- Points: decided here on the server, never by the phone (rules in rewards/pointsEngine.cjs) ----
+const rewards = createPointsEngine({
+  stateFile: "rewards.json",
+  config: {
+    // Website (laptop) users: points pause at this many photo points and a reward code waits in the app.
+    // Set WEB_POINTS_LIMIT=50 on the server for a quick live demo.
+    WEB_PHOTO_POINTS_LIMIT: Number(process.env.WEB_POINTS_LIMIT) || 1000,
+    PLAY_STORE_URL: "https://play.google.com/store/apps/details?id=com.ecoschool.ai",
+  },
+});
+// One-time carry-over of points students had before the server took over
+try {
+  const old = JSON.parse(fs.readFileSync("scores.json", "utf8"));
+  for (const [user, sc] of Object.entries(old)) rewards.importStartingPoints(user, Number(sc.points) || 0, Number(sc.scanned) || 0);
+} catch {}
+
+const cleanPlatform = (p) => (p === "android" || p === "ios" ? p : "web");
+const scoreScan = async (req, { inputType, ai, imageBuffer }) => {
+  const { user, deviceId, platform, capturedInApp } = req.body;
+  if (!user) return null;
+  const userId = String(user).slice(0, 40);
+  rewards.registerUser({ userId, deviceId });
+  const scoring = await rewards.processScan({
+    userId, deviceId, inputType, ai, imageBuffer,
+    capturedInApp: capturedInApp === true, platform: cleanPlatform(platform),
+  });
+  return { scoring, balance: rewards.getBalance(userId) };
+};
+
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+
+// Qwen occasionally slips Chinese/Japanese/Korean words into English answers — remove them
+const stripCJK = (s) => s.replace(/[　-〿぀-ヿ㐀-鿿가-힯＀-￯]+/g, "").replace(/ {2,}/g, " ");
 
 // Text classification
 app.post("/api/classify-waste", async (req, res) => {
@@ -23,7 +58,7 @@ app.post("/api/classify-waste", async (req, res) => {
       messages: [
         {
           role: "user",
-          content: `You are a waste classification expert for a school recycling app.
+          content: `You are a waste classification expert for a school recycling app. Always write every word in English only — never use Chinese or any other language.
 
 Classify this item: "${item}"
 
@@ -36,11 +71,13 @@ Category must be one of: Wet Waste, E-Waste, Recyclable Waste, Dry Waste, Hazard
       max_tokens: 200,
     });
 
-    const text = completion.choices[0]?.message?.content ?? "";
+    const text = stripCJK(completion.choices[0]?.message?.content ?? "");
     console.log("Groq response:", text);
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error("No JSON found");
-    res.json(JSON.parse(jsonMatch[0]));
+    const data = JSON.parse(jsonMatch[0]);
+    const scored = await scoreScan(req, { inputType: "text", ai: { item, category: data.category, tip: data.tip } });
+    res.json(scored ? { ...data, points: scored.scoring.awarded, scoring: scored.scoring, balance: scored.balance } : data);
   } catch (err) {
     console.error("Error:", err.message);
     res.status(500).json({ error: "Classification failed" });
@@ -65,12 +102,14 @@ app.post("/api/classify-image", async (req, res) => {
             },
             {
               type: "text",
-              text: `You are a waste classification expert for a school recycling app.
+              text: `You are a waste classification expert for a school recycling app. Always write every word in English only — never use Chinese or any other language.
 
 Look at this image and identify the waste item, then classify it.
 
 Respond ONLY with a valid JSON object, no other text, no markdown, no code blocks:
-{"item":"banana peel","category":"Wet Waste","emoji":"🌿","points":15,"tip":"Compost it or throw in green bin"}
+{"item":"banana peel","category":"Wet Waste","emoji":"🌿","points":15,"tip":"Compost it or throw in green bin","isRealPhoto":true,"isScreenOrPrint":false}
+
+Set "isScreenOrPrint" to true (and "isRealPhoto" to false) if the item is shown on a phone, laptop or TV screen, or is a printed photo, poster or drawing instead of a real object in front of the camera.
 
 Category must be one of: Wet Waste, E-Waste, Recyclable Waste, Dry Waste, Hazardous Waste, Medical Waste, Non-Recyclable Waste`,
             },
@@ -80,11 +119,17 @@ Category must be one of: Wet Waste, E-Waste, Recyclable Waste, Dry Waste, Hazard
       max_tokens: 200,
     });
 
-    const text = completion.choices[0]?.message?.content ?? "";
+    const text = stripCJK(completion.choices[0]?.message?.content ?? "");
     console.log("Image response:", text);
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error("No JSON found");
-    res.json(JSON.parse(jsonMatch[0]));
+    const data = JSON.parse(jsonMatch[0]);
+    const imageBuffer = Buffer.from(String(imageBase64).replace(/^data:[^,]*,/, ""), "base64");
+    const scored = await scoreScan(req, {
+      inputType: "photo", imageBuffer,
+      ai: { item: data.item, category: data.category, tip: data.tip, isRealPhoto: data.isRealPhoto, isScreenOrPrint: data.isScreenOrPrint },
+    });
+    res.json(scored ? { ...data, points: scored.scoring.awarded, scoring: scored.scoring, balance: scored.balance } : data);
   } catch (err) {
     console.error("Error:", err.message);
     res.status(500).json({ error: "Image classification failed" });
@@ -95,22 +140,38 @@ const SCORES_FILE = "scores.json";
 const readScores = () => { try { return JSON.parse(fs.readFileSync(SCORES_FILE, "utf8")); } catch { return {}; } };
 const writeScores = (data) => fs.writeFileSync(SCORES_FILE, JSON.stringify(data));
 
-app.get("/api/scores", (_req, res) => res.json(readScores()));
-app.post("/api/scores", (req, res) => {
-  const { user, points, scanned } = req.body;
-  if (!user) return res.status(400).json({ error: "No user" });
-  const scores = readScores();
-  scores[user] = { points: Number(points) || 0, scanned: Number(scanned) || 0, updated: Date.now() };
-  writeScores(scores);
-  res.json({ ok: true });
-});
+app.get("/api/scores", (_req, res) => res.json(rewards.leaderboard()));
+// Old app versions still send their own points here: ignored, the server keeps score now
+app.post("/api/scores", (_req, res) => res.json({ ok: true, ignored: true }));
 app.delete("/api/scores", (req, res) => {
   const { keep } = req.query;
+  if (!keep || !readAdmins().includes(keep)) return res.status(403).json({ error: "Admins only" });
+  rewards.resetPoints(keep);
   const scores = readScores();
-  const fresh = {};
-  if (keep && scores[keep]) fresh[keep] = scores[keep];
-  writeScores(fresh);
+  writeScores(scores[keep] ? { [keep]: scores[keep] } : {});
   res.json({ ok: true });
+});
+
+// A student's points, badges and website → app reward
+app.get("/api/points/:user", (req, res) => {
+  const userId = String(req.params.user).slice(0, 40);
+  rewards.registerUser({ userId });
+  res.json({ ...rewards.getBalance(userId), appReward: rewards.getAppReward(userId, cleanPlatform(req.query.platform)) });
+});
+// Admin /setpoints
+app.post("/api/points/admin-set", (req, res) => {
+  const { admin, target, points } = req.body;
+  if (!admin || !readAdmins().includes(admin)) return res.status(403).json({ error: "Admins only" });
+  if (!target || isNaN(Number(points))) return res.status(400).json({ error: "target and points required" });
+  res.json(rewards.adminSetPoints(String(target), Number(points), admin));
+});
+// Claim the website reward — only works from the phone app
+app.post("/api/reward/claim", async (req, res) => {
+  try {
+    res.json(await rewards.claimAppReward(String(req.body.user || ""), { platform: cleanPlatform(req.body.platform), code: req.body.code }));
+  } catch (e) {
+    res.status(e.status || 500).json({ error: e.message });
+  }
 });
 
 // News feed (cached 1 hour)
@@ -209,7 +270,7 @@ app.post("/api/find-recyclers", async (req, res) => {
       model: "qwen/qwen3.8-27b",
       messages: [{
         role: "user",
-        content: `You are a recycling expert helping students in India find companies that recycle specific items.
+        content: `You are a recycling expert helping students in India find companies that recycle specific items. Always write every word in English only — never use Chinese or any other language.
 
 For the item: "${item}"
 
@@ -220,7 +281,7 @@ Respond ONLY with a valid JSON object, no markdown:
       }],
       max_tokens: 400,
     });
-    const text = completion.choices[0]?.message?.content ?? "";
+    const text = stripCJK(completion.choices[0]?.message?.content ?? "");
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error("No JSON found");
     res.json(JSON.parse(jsonMatch[0]));
@@ -239,7 +300,7 @@ app.post("/api/classify-flower", async (req, res) => {
       model: "qwen/qwen3.8-27b",
       messages: [{
         role: "user",
-        content: `You are an expert in flower recycling and upcycling for a school project in India.
+        content: `You are an expert in flower recycling and upcycling for a school project in India. Always write every word in English only — never use Chinese or any other language.
 
 Classify this flower or plant item: "${item}"
 
@@ -257,7 +318,7 @@ Product must be one of: Agarbatti, Gulal/Colors, Fertilizer/Compost, Perfume/Att
       }],
       max_tokens: 200,
     });
-    const text = completion.choices[0]?.message?.content ?? "";
+    const text = stripCJK(completion.choices[0]?.message?.content ?? "");
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error("No JSON found");
     res.json(JSON.parse(jsonMatch[0]));
@@ -279,7 +340,7 @@ app.post("/api/classify-flower-image", async (req, res) => {
           { type: "image_url", image_url: { url: imageBase64 } },
           {
             type: "text",
-            text: `You are an expert in flower recycling and upcycling for a school project in India.
+            text: `You are an expert in flower recycling and upcycling for a school project in India. Always write every word in English only — never use Chinese or any other language.
 
 Look at this image and identify the flower, then classify what it can be used for.
 
@@ -299,7 +360,7 @@ Product must be one of: Agarbatti, Gulal/Colors, Fertilizer/Compost, Perfume/Att
       }],
       max_tokens: 200,
     });
-    const text = completion.choices[0]?.message?.content ?? "";
+    const text = stripCJK(completion.choices[0]?.message?.content ?? "");
     const jsonMatch = text.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error("No JSON found");
     res.json(JSON.parse(jsonMatch[0]));

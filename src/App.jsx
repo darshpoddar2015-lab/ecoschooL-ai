@@ -1,9 +1,11 @@
 import { useState, useRef, useEffect } from "react";
 
+// Surfaces and text use CSS variables so dark mode can swap them (see index.css)
 const C = {
   green: "#00c853", darkGreen: "#1b5e20", medGreen: "#2e7d32",
-  lightGreen: "#f1f8e9", bg: "#f0f4f0", white: "#ffffff",
-  gray: "#9e9e9e", dark: "#212121",
+  lightGreen: "var(--eco-tint-green)", bg: "var(--eco-bg)", white: "var(--eco-surface)",
+  gray: "var(--eco-muted)", dark: "var(--eco-text)",
+  greenText: "var(--eco-green-text)",
 };
 
 const categoryColors = {
@@ -71,6 +73,34 @@ const RANK_MAP = {
 };
 
 
+// "AA Battery", "used batteries", "old phone battery" -> "battery"
+const STOP_WORDS = new Set(["a","an","the","of","some","empty","used","old","new","small","big","large","broken","half","piece","pieces","bit","bits"]);
+const itemKey = (name) => {
+  const words = String(name || "").toLowerCase().replace(/[^a-z0-9 ]/g, " ").split(/\s+/).filter((w) => w && !STOP_WORDS.has(w));
+  const head = words[words.length - 1] || "";
+  if (/ies$/.test(head)) return head.slice(0, -3) + "y";
+  if (/(ch|sh|x|ss)es$/.test(head)) return head.slice(0, -2);
+  if (/[^s]s$/.test(head)) return head.slice(0, -1);
+  return head;
+};
+const SAME_ITEM_WINDOW_MS = 24 * 60 * 60 * 1000;
+// "android" inside the Play Store app (Capacitor), "web" on the website / laptop
+const PLATFORM = window.Capacitor?.isNativePlatform?.() ? (window.Capacitor.getPlatform?.() || "android") : "web";
+const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.ecoschool.ai";
+const getDeviceId = () => {
+  let id = localStorage.getItem("eco_device_id");
+  if (!id) { id = crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; localStorage.setItem("eco_device_id", id); }
+  return id;
+};
+const formatWhen = (at) => {
+  const d = new Date(at), now = new Date();
+  const time = d.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" }).toLowerCase();
+  const dayDiff = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 86400000);
+  if (dayDiff === 0) return `today at ${time}`;
+  if (dayDiff === 1) return `yesterday at ${time}`;
+  return `on ${d.toLocaleDateString("en-IN", { day: "numeric", month: "short" })} at ${time}`;
+};
+
 export default function App() {
   const [loggedIn, setLoggedIn] = useState(!!localStorage.getItem("eco_user"));
   const [username, setUsername] = useState(localStorage.getItem("eco_user") || "");
@@ -82,7 +112,35 @@ export default function App() {
   const isAdmin = admins.includes(username);
   const API = import.meta.env.VITE_API_URL || `http://${window.location.hostname}:3001`;
 
+  const [theme, setTheme] = useState(() => localStorage.getItem("eco_theme") || "system");
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia?.("(prefers-color-scheme: dark)").matches || false);
+  const isDark = theme === "dark" || (theme === "system" && systemDark);
+  useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    if (!mq) return;
+    const onChange = (e) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+  useEffect(() => {
+    document.documentElement.dataset.theme = isDark ? "dark" : "light";
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", isDark ? "#0f1712" : "#1b5e20");
+    localStorage.setItem("eco_theme", theme);
+  }, [isDark, theme]);
+  const toggleTheme = () => setTheme(isDark ? "light" : "dark");
+
   const [tab, setTab] = useState("home");
+  const [historyHighlight, setHistoryHighlight] = useState(null); // { at, message }
+  const [badges, setBadges] = useState([]);
+  const [appReward, setAppReward] = useState(null);   // website → app reward (from the server)
+  const [claimMsg, setClaimMsg] = useState("");
+  const highlightRef = useRef(null);
+  useEffect(() => {
+    if (!historyHighlight || tab !== "history") return;
+    setTimeout(() => highlightRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }), 150);
+    const t = setTimeout(() => setHistoryHighlight(null), 9000);
+    return () => clearTimeout(t);
+  }, [historyHighlight, tab]);
   const DEFAULT_TABS = ["home","scan","history","leaderboard","chat","dms","feedback","support"];
   const [tabOrder, setTabOrder] = useState(() => {
     try { const s = JSON.parse(localStorage.getItem("eco_tab_order")); return Array.isArray(s) && s.length === 8 ? s : null; } catch { return null; }
@@ -155,10 +213,28 @@ export default function App() {
     const i = setInterval(fetchScores, 10000);
     return () => clearInterval(i);
   }, [loggedIn]);
-  useEffect(() => {
-    if (!loggedIn || !username) return;
-    fetch(`${API}/api/scores`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user: username, points, scanned: history.length }) }).catch(() => {});
-  }, [points, history.length, loggedIn]);
+  // Points live on the server now; the phone only displays them
+  const refreshPoints = async (name = username) => {
+    if (!name) return;
+    try {
+      const d = await (await fetch(`${API}/api/points/${encodeURIComponent(name)}?platform=${PLATFORM}`)).json();
+      if (typeof d.total === "number") setPoints(d.total);
+      setBadges(d.badges || []);
+      setAppReward(d.appReward || null);
+    } catch {}
+  };
+  useEffect(() => { if (loggedIn && username) refreshPoints(); }, [loggedIn, username]);
+  const claimReward = async () => {
+    try {
+      const r = await fetch(`${API}/api/reward/claim`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user: username, platform: PLATFORM, code: appReward?.code }),
+      });
+      const d = await r.json();
+      setClaimMsg(r.ok ? d.message : `❌ ${d.error}`);
+      refreshPoints();
+    } catch { setClaimMsg("❌ Could not reach the server. Try again."); }
+  };
   useEffect(() => {
     if (!loggedIn) return;
     if ("Notification" in window) {
@@ -303,10 +379,17 @@ export default function App() {
         const target = parts[1]; const amt = Number(parts[2]);
         if (isNaN(amt)) { await sysPost("❌ Invalid amount."); }
         else {
-          localStorage.setItem(`eco_points_${target}`, amt);
-          if (target === username) setPoints(amt);
-          refreshSpectator(target);
-          await sysPost(`⭐ ${target}'s points set to ${amt}.`);
+          const r = await fetch(`${API}/api/points/admin-set`, {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ admin: username, target, points: amt }),
+          }).catch(() => null);
+          if (!r || !r.ok) { await sysPost("❌ Could not set points (server says admins only)."); }
+          else {
+            localStorage.setItem(`eco_points_${target}`, amt);
+            if (target === username) setPoints(amt);
+            refreshSpectator(target);
+            await sysPost(`⭐ ${target}'s points set to ${amt}.`);
+          }
         }
       } else if (cmd === "/setscanned" && parts[1] && parts[2]) {
         const target = parts[1]; const amt = Number(parts[2]);
@@ -401,9 +484,30 @@ export default function App() {
   };
 
   const handleResult = (data, itemName) => {
-    setResult(data);
-    setPoints((p) => p + data.points);
-    setHistory((p) => [{ item: itemName || data.item || "Unknown", ...data, time: new Date().toLocaleTimeString() }, ...p.slice(0, 19)]);
+    const name = itemName || data.item || "Unknown";
+    const key = itemKey(name);
+    const now = Date.now();
+    const s = data.scoring; // the server's decision (missing only if talking to an old server)
+    if (data.balance) { setPoints(data.balance.total); setBadges(data.balance.badges || []); }
+    if (s?.appReward) refreshPoints();
+    const localEarlier = key && history.find((h) => h.at && now - h.at < SAME_ITEM_WINDOW_MS
+      && itemKey(h.item) === key && h.category === data.category);
+    if (s ? s.alreadyScanned : localEarlier) {
+      const target = localEarlier || history.find((h) => itemKey(h.item) === itemKey(s.alreadyScanned.item));
+      setResult(null);
+      setHistoryHighlight({
+        at: target?.at ?? null,
+        message: s
+          ? s.message.replace(" Opening it in your history.", " No points for the same item within 24 hours. Here it is in your history:")
+          : `You already scanned ${localEarlier.item} ${formatWhen(localEarlier.at)} and earned ${localEarlier.points} points. No points for the same item within 24 hours. Here it is in your history:`,
+      });
+      setTab("history");
+      return;
+    }
+    const awarded = s ? s.awarded : data.points;
+    setResult({ ...data, points: awarded, pointsMessage: s && (s.awarded === 0 || s.appReward) ? s.message : null });
+    if (!s) setPoints((p) => p + data.points);
+    setHistory((p) => [{ item: name, ...data, points: awarded, at: now, time: new Date(now).toLocaleTimeString() }, ...p.slice(0, 19)]);
   };
 
   const analyzeWaste = async () => {
@@ -412,7 +516,7 @@ export default function App() {
     try {
       const res = await fetch(`${API}/api/classify-waste`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ item: waste }),
+        body: JSON.stringify({ item: waste, user: username, deviceId: getDeviceId(), platform: PLATFORM }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);
@@ -463,14 +567,14 @@ export default function App() {
     img.src = url;
   });
 
-  const analyzeImage = async (file) => {
+  const analyzeImage = async (file, fromCamera = false) => {
     setLoading(true); setResult(null); setRecyclerResult(null); setScanMode("waste");
     try {
       const base64 = await resizeImage(file);
       setPreview(base64);
       const res = await fetch(`${API}/api/classify-image`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: base64 }),
+        body: JSON.stringify({ imageBase64: base64, user: username, deviceId: getDeviceId(), platform: PLATFORM, capturedInApp: fromCamera }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);
@@ -520,8 +624,9 @@ export default function App() {
 
   const inputStyle = {
     width: "100%", padding: "13px 14px", fontSize: 15,
-    borderRadius: 12, border: "1.5px solid #e0e0e0",
+    borderRadius: 12, border: "1.5px solid var(--eco-border)",
     outline: "none", boxSizing: "border-box", marginBottom: 12,
+    background: C.white, color: C.dark,
   };
   const btnStyle = (bg) => ({
     width: "100%", padding: 14, background: bg, color: "white",
@@ -533,7 +638,7 @@ export default function App() {
       <div style={{ background: C.white, borderRadius: 24, padding: 32, width: "100%", maxWidth: 380, boxShadow: "0 20px 60px rgba(0,0,0,0.3)" }}>
         <div style={{ textAlign: "center", marginBottom: 24 }}>
           <div style={{ fontSize: 56, marginBottom: 8 }}>🌱</div>
-          <h2 style={{ margin: 0, color: C.darkGreen, fontSize: 26, fontWeight: 800 }}>EcoSchool AI</h2>
+          <h2 style={{ margin: 0, color: C.greenText, fontSize: 26, fontWeight: 800 }}>EcoSchool AI</h2>
           <p style={{ color: C.gray, fontSize: 14, margin: "6px 0 0" }}>learn. grow. thrive.</p>
         </div>
 
@@ -547,8 +652,8 @@ export default function App() {
         </>}
 
         {loginStep === "adminpass" && <>
-          <div style={{ background: "#fff3e0", borderRadius: 12, padding: 12, marginBottom: 16, textAlign: "center" }}>
-            <p style={{ margin: 0, fontWeight: 700, color: "#e65100" }}>👑 Admin Login</p>
+          <div style={{ background: "var(--eco-tint-orange)", borderRadius: 12, padding: 12, marginBottom: 16, textAlign: "center" }}>
+            <p style={{ margin: 0, fontWeight: 700, color: "var(--eco-orange-text)" }}>👑 Admin Login</p>
           </div>
           <input value={passInput} onChange={(e) => setPassInput(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && handleAdminLogin()}
@@ -560,7 +665,7 @@ export default function App() {
 
         {loginStep === "password" && <>
           <div style={{ background: C.lightGreen, borderRadius: 12, padding: 12, marginBottom: 16, textAlign: "center" }}>
-            <p style={{ margin: 0, fontWeight: 700, color: C.darkGreen }}>Welcome back, {loginInput.trim()}! 👋</p>
+            <p style={{ margin: 0, fontWeight: 700, color: C.greenText }}>Welcome back, {loginInput.trim()}! 👋</p>
             <p style={{ margin: "4px 0 0", fontSize: 13, color: C.gray }}>Enter your password</p>
           </div>
           <input value={passInput} onChange={(e) => setPassInput(e.target.value)}
@@ -572,8 +677,8 @@ export default function App() {
         </>}
 
         {loginStep === "setpassword" && <>
-          <div style={{ background: "#e3f2fd", borderRadius: 12, padding: 12, marginBottom: 16, textAlign: "center" }}>
-            <p style={{ margin: 0, fontWeight: 700, color: "#1565c0" }}>🎉 New account: {loginInput.trim()}</p>
+          <div style={{ background: "var(--eco-tint-blue)", borderRadius: 12, padding: 12, marginBottom: 16, textAlign: "center" }}>
+            <p style={{ margin: 0, fontWeight: 700, color: "var(--eco-blue-text)" }}>🎉 New account: {loginInput.trim()}</p>
             <p style={{ margin: "4px 0 0", fontSize: 13, color: C.gray }}>Create a password to protect your progress</p>
           </div>
           <input value={passInput} onChange={(e) => setPassInput(e.target.value)}
@@ -617,7 +722,7 @@ export default function App() {
         .eco-quick-card:active { transform: scale(0.96); }
         .eco-news-card { transition: transform 0.15s ease; animation: fadeInUp 0.3s ease both; }
         .eco-news-card:active { transform: scale(0.97); }
-        .eco-shimmer { background: linear-gradient(90deg,#f0f0f0 25%,#e0e0e0 50%,#f0f0f0 75%); background-size:200% 100%; animation: shimmer 1.4s infinite; border-radius:10px; }
+        .eco-shimmer { background: linear-gradient(90deg,var(--eco-soft) 25%,var(--eco-border) 50%,var(--eco-soft) 75%); background-size:200% 100%; animation: shimmer 1.4s infinite; border-radius:10px; }
         .eco-header { animation: fadeIn 0.5s ease; }
         .eco-result { animation: pop 0.45s cubic-bezier(.17,.67,.35,1.2) both; }
         .eco-lb-row { animation: slideInLeft 0.3s ease both; }
@@ -628,6 +733,8 @@ export default function App() {
         .eco-lb-row:nth-child(5){animation-delay:.16s}
         .eco-lb-row:nth-child(n+6){animation-delay:.2s}
         .eco-msg { animation: fadeInUp 0.25s ease both; }
+        @keyframes historyHit { 0%,100%{transform:scale(1)} 50%{transform:scale(1.025)} }
+        .eco-history-hit { animation: historyHit 0.9s ease-in-out 3; }
       `}</style>
 
       {/* SPECTATOR MODAL */}
@@ -636,10 +743,10 @@ export default function App() {
           <div style={{ background: C.white, borderRadius: "20px 20px 0 0", padding: 20, width: "100%", maxWidth: 480, maxHeight: "80vh", overflowY: "auto" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
               <div>
-                <h3 style={{ margin: 0, color: C.darkGreen }}>👁️ Spectating: {spectatorTarget.name}</h3>
+                <h3 style={{ margin: 0, color: C.greenText }}>👁️ Spectating: {spectatorTarget.name}</h3>
                 <p style={{ margin: "2px 0 0", fontSize: 12, color: C.gray }}>Read-only view</p>
               </div>
-              <button onClick={() => setSpectatorTarget(null)} style={{ background: "#ffebee", border: "none", borderRadius: 10, padding: "6px 14px", color: "#c62828", fontWeight: 700, cursor: "pointer" }}>✕</button>
+              <button onClick={() => setSpectatorTarget(null)} style={{ background: "var(--eco-tint-red)", border: "none", borderRadius: 10, padding: "6px 14px", color: "var(--eco-red-text)", fontWeight: 700, cursor: "pointer" }}>✕</button>
             </div>
             <div style={{ background: `linear-gradient(135deg, ${C.darkGreen}, ${C.green})`, borderRadius: 14, padding: 16, color: "white", marginBottom: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between" }}>
@@ -655,7 +762,7 @@ export default function App() {
                 </div>
               </div>
             </div>
-            <div style={{ background: "#fff3e0", borderRadius: 12, padding: 12, marginBottom: 14, fontSize: 12, color: "#e65100" }}>
+            <div style={{ background: "var(--eco-tint-orange)", borderRadius: 12, padding: 12, marginBottom: 14, fontSize: 12, color: "var(--eco-orange-text)" }}>
               <strong>Admin quick commands:</strong><br />
               /setpoints {spectatorTarget.name} [n] · /setscanned {spectatorTarget.name} [n] · /dm {spectatorTarget.name} [msg]
             </div>
@@ -665,7 +772,7 @@ export default function App() {
               : spectatorTarget.history.slice(0, 10).map((h, i) => (
                 <div key={i} style={{ background: C.lightGreen, borderRadius: 10, padding: "8px 12px", marginBottom: 6, display: "flex", justifyContent: "space-between" }}>
                   <span style={{ fontSize: 13, color: C.dark, textTransform: "capitalize" }}>{h.emoji} {h.item}</span>
-                  <span style={{ fontSize: 12, color: C.darkGreen, fontWeight: 700 }}>+{h.points}</span>
+                  <span style={{ fontSize: 12, color: C.greenText, fontWeight: 700 }}>+{h.points}</span>
                 </div>
               ))
             }
@@ -680,12 +787,17 @@ export default function App() {
             <p style={{ margin: 0, fontSize: 13, opacity: 0.85 }}>Welcome back, <strong>{username}</strong> {isAdmin ? "👑" : "👋"}</p>
             <h2 style={{ margin: "2px 0 0", fontSize: 20, fontWeight: 800 }}>EcoSchool AI</h2>
           </div>
-          <button onClick={logout} style={{ background: "rgba(255,255,255,0.2)", border: "none", borderRadius: 20, padding: "6px 12px", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 600 }}>Logout</button>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button onClick={toggleTheme} aria-label={isDark ? "Switch to light mode" : "Switch to dark mode"} title={isDark ? "Light mode" : "Dark mode"}
+              style={{ background: "rgba(255,255,255,0.2)", border: "none", borderRadius: 20, padding: "6px 10px", color: "white", cursor: "pointer", fontSize: 14 }}>{isDark ? "☀️" : "🌙"}</button>
+            <button onClick={logout} style={{ background: "rgba(255,255,255,0.2)", border: "none", borderRadius: 20, padding: "6px 12px", color: "white", cursor: "pointer", fontSize: 12, fontWeight: 600 }}>Logout</button>
+          </div>
         </div>
         <div style={{ display: "flex", gap: 6, marginTop: 10, alignItems: "center", flexWrap: "wrap" }}>
           <div style={{ background: "rgba(255,255,255,0.2)", borderRadius: 20, padding: "3px 12px", fontSize: 12, fontWeight: 600 }}>{levelName}</div>
           {isAdmin && <div style={{ background: "#e65100", borderRadius: 20, padding: "3px 12px", fontSize: 12, fontWeight: 700 }}>👑 Admin</div>}
           {roles[username] && <div style={{ background: "#6a1b9a", borderRadius: 20, padding: "3px 12px", fontSize: 12, fontWeight: 600 }}>🎭 {roles[username]}</div>}
+          {badges.map((b) => <div key={b} style={{ background: "#f9a825", color: "#3e2723", borderRadius: 20, padding: "3px 12px", fontSize: 12, fontWeight: 700 }}>🏅 {b}</div>)}
         </div>
         <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
           {[{ label: "Points", value: `⭐ ${points}` }, { label: "Streak", value: `${streak}d 🔥` }, { label: "Scanned", value: `♻️ ${history.length}` }].map((s) => (
@@ -702,15 +814,46 @@ export default function App() {
         {/* HOME */}
         {tab === "home" && (
           <div>
+            {appReward && PLATFORM === "web" && (appReward.unlocked ? (
+              <div className="eco-pop" style={{ background: "var(--eco-tint-yellow)", border: "1.5px solid #ffe082", borderRadius: 14, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontWeight: 800, color: C.dark, fontSize: 15 }}>{appReward.claimed ? "✅ Website reward claimed" : "🎁 Website reward unlocked!"}</div>
+                {!appReward.claimed && <>
+                  <div style={{ fontSize: 13, color: "var(--eco-text-2)", margin: "6px 0 8px" }}>
+                    You earned {appReward.laptopGoal.toLocaleString("en-IN")} points on the website. Your code:
+                  </div>
+                  <div style={{ fontFamily: "monospace", fontSize: 22, fontWeight: 800, letterSpacing: 2, color: C.greenText, background: C.white, borderRadius: 10, padding: "8px 12px", textAlign: "center" }}>{appReward.code}</div>
+                  <div style={{ fontSize: 13, color: "var(--eco-text-2)", margin: "8px 0 10px" }}>
+                    Open the EcoSchool AI app on your phone with the same username to see the full code and claim <strong>{appReward.reward}</strong>. Points on the website are paused; keep scanning in the app.
+                  </div>
+                  <a href={appReward.appUrl || PLAY_STORE_URL} target="_blank" rel="noopener noreferrer"
+                    style={{ display: "block", textAlign: "center", background: C.darkGreen, color: "white", borderRadius: 10, padding: 10, fontWeight: 700, textDecoration: "none" }}>📲 Get it on Google Play</a>
+                </>}
+              </div>
+            ) : (
+              <div style={{ background: C.white, borderRadius: 12, padding: "10px 12px", marginBottom: 14, fontSize: 12, color: C.gray }}>
+                💻 Website photo points: <strong style={{ color: C.dark }}>{appReward.laptopPoints}/{appReward.laptopGoal.toLocaleString("en-IN")}</strong>. Reach {appReward.laptopGoal.toLocaleString("en-IN")} to unlock {appReward.reward} in the app.
+                <div style={{ height: 6, background: "var(--eco-soft)", borderRadius: 3, marginTop: 6 }}>
+                  <div style={{ width: `${Math.min(100, (appReward.laptopPoints / appReward.laptopGoal) * 100)}%`, height: "100%", background: C.green, borderRadius: 3 }} />
+                </div>
+              </div>
+            ))}
+            {appReward?.unlocked && PLATFORM !== "web" && !appReward.claimed && (
+              <div className="eco-pop" style={{ background: "var(--eco-tint-yellow)", border: "1.5px solid #ffe082", borderRadius: 14, padding: 14, marginBottom: 14 }}>
+                <div style={{ fontWeight: 800, color: C.dark, fontSize: 15 }}>🎁 Your website reward is here!</div>
+                <div style={{ fontFamily: "monospace", fontSize: 22, fontWeight: 800, letterSpacing: 2, color: C.greenText, background: C.white, borderRadius: 10, padding: "8px 12px", textAlign: "center", margin: "8px 0" }}>{appReward.code}</div>
+                <button onClick={claimReward} className="eco-btn" style={{ width: "100%", padding: 12, background: C.darkGreen, color: "white", border: "none", borderRadius: 10, fontWeight: 700, cursor: "pointer" }}>Claim {appReward.reward}</button>
+              </div>
+            )}
+            {claimMsg && <div className="eco-pop" style={{ background: C.lightGreen, color: C.greenText, borderRadius: 12, padding: "10px 12px", marginBottom: 14, fontWeight: 700, fontSize: 13 }}>{claimMsg}</div>}
             <h3 style={{ color: C.dark, marginTop: 0, marginBottom: 10, fontSize: 15 }}>Quick Actions</h3>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
               {[
-                { icon: "♻️", label: "Scan Item",       color: "#e8f5e9", border: "#a5d6a7", action: () => setTab("scan") },
-                { icon: "📊", label: "My History",       color: "#e3f2fd", border: "#90caf9", action: () => setTab("history") },
-                { icon: "🏆", label: "Leaderboard",      color: "#fff8e1", border: "#ffe082", action: () => setTab("leaderboard") },
-                { icon: "💬", label: "Community Chat",   color: "#fce4ec", border: "#f48fb1", action: () => setTab("chat") },
-                { icon: "⭐", label: "Give Feedback",    color: "#fff3e0", border: "#ffcc80", action: () => setTab("feedback") },
-                { icon: "❓", label: "Help & Support",   color: "#ede7f6", border: "#ce93d8", action: () => setTab("support") },
+                { icon: "♻️", label: "Scan Item",       color: "var(--eco-tint-green-2)", border: "#a5d6a7", action: () => setTab("scan") },
+                { icon: "📊", label: "My History",       color: "var(--eco-tint-blue)", border: "#90caf9", action: () => setTab("history") },
+                { icon: "🏆", label: "Leaderboard",      color: "var(--eco-tint-yellow)", border: "#ffe082", action: () => setTab("leaderboard") },
+                { icon: "💬", label: "Community Chat",   color: "var(--eco-tint-pink)", border: "#f48fb1", action: () => setTab("chat") },
+                { icon: "⭐", label: "Give Feedback",    color: "var(--eco-tint-orange)", border: "#ffcc80", action: () => setTab("feedback") },
+                { icon: "❓", label: "Help & Support",   color: "var(--eco-tint-indigo)", border: "#ce93d8", action: () => setTab("support") },
               ].map((item) => (
                 <div key={item.label} onClick={item.action} className="eco-card eco-quick-card"
                   style={{ background: item.color, borderRadius: 14, padding: "16px 10px", textAlign: "center", cursor: "pointer", border: `1.5px solid ${item.border}` }}>
@@ -723,9 +866,9 @@ export default function App() {
               <div style={{ fontSize: 11, color: "rgba(255,255,255,0.8)", marginBottom: 3 }}>💡 Eco Tip — tap for next</div>
               <p style={{ margin: 0, color: "white", fontSize: 14, lineHeight: 1.5 }}>{tips[tipIndex]}</p>
             </div>
-            <div style={{ background: notifEnabled ? C.lightGreen : C.white, borderRadius: 14, padding: 12, marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", border: `1px solid ${notifEnabled ? "#a5d6a7" : "#e0e0e0"}` }}>
+            <div style={{ background: notifEnabled ? C.lightGreen : C.white, borderRadius: 14, padding: 12, marginTop: 10, display: "flex", alignItems: "center", justifyContent: "space-between", border: `1px solid ${notifEnabled ? "#a5d6a7" : "var(--eco-border)"}` }}>
               <div>
-                <div style={{ fontWeight: 700, color: C.darkGreen, fontSize: 14 }}>🔔 Daily Reminders</div>
+                <div style={{ fontWeight: 700, color: C.greenText, fontSize: 14 }}>🔔 Daily Reminders</div>
                 <div style={{ fontSize: 12, color: C.gray }}>{notifEnabled ? "✅ You're all set!" : "Get reminded to recycle daily"}</div>
               </div>
               <button onClick={enableNotifications} disabled={notifEnabled}
@@ -745,8 +888,8 @@ export default function App() {
               <div style={{ display: "flex", gap: 10, overflowX: "auto", paddingBottom: 6, scrollbarWidth: "none" }}>
                 {news.map((n, i) => (
                   <a key={i} href={n.link} target="_blank" rel="noopener noreferrer" className="eco-news-card"
-                    style={{ minWidth: 220, maxWidth: 240, background: C.white, borderRadius: 14, padding: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.07)", textDecoration: "none", display: "block", animationDelay: `${i * 0.06}s`, border: "1.5px solid #e8f5e9", flexShrink: 0 }}>
-                    <div style={{ fontSize: 10, color: C.darkGreen, fontWeight: 700, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.5 }}>{n.source}</div>
+                    style={{ minWidth: 220, maxWidth: 240, background: C.white, borderRadius: 14, padding: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.07)", textDecoration: "none", display: "block", animationDelay: `${i * 0.06}s`, border: "1.5px solid var(--eco-tint-green-2)", flexShrink: 0 }}>
+                    <div style={{ fontSize: 10, color: C.greenText, fontWeight: 700, marginBottom: 4, textTransform: "uppercase", letterSpacing: 0.5 }}>{n.source}</div>
                     <div style={{ fontWeight: 700, color: C.dark, fontSize: 13, lineHeight: 1.4, marginBottom: 4, display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{n.title}</div>
                     <div style={{ fontSize: 11, color: C.gray }}>{n.date ? new Date(n.date).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : ""}</div>
                   </a>
@@ -757,7 +900,7 @@ export default function App() {
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
               {RANKS.map((r) => (
                 <div key={r.name} style={{ background: C.white, borderRadius: 10, padding: "8px 12px", display: "flex", justifyContent: "space-between", alignItems: "center", boxShadow: "0 1px 4px rgba(0,0,0,0.05)", border: levelName === r.name ? `1.5px solid ${C.green}` : "1.5px solid transparent" }}>
-                  <span style={{ fontSize: 12, fontWeight: levelName === r.name ? 800 : 600, color: levelName === r.name ? C.darkGreen : C.dark }}>{r.name}</span>
+                  <span style={{ fontSize: 12, fontWeight: levelName === r.name ? 800 : 600, color: levelName === r.name ? C.greenText : C.dark }}>{r.name}</span>
                   <span style={{ fontSize: 10, color: C.gray }}>{r.min}+</span>
                 </div>
               ))}
@@ -772,11 +915,11 @@ export default function App() {
             <p style={{ color: C.gray, fontSize: 13, marginTop: 0, marginBottom: 12 }}>Classify waste <strong>or</strong> find companies that recycle it</p>
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginBottom: 12 }}>
-              <label className="eco-btn" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: 14, background: "#e3f2fd", border: "2px solid #90caf9", borderRadius: 14, fontSize: 14, fontWeight: 700, cursor: "pointer", color: "#1565c0" }}>
+              <label className="eco-btn" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: 14, background: "var(--eco-tint-blue)", border: "2px solid #90caf9", borderRadius: 14, fontSize: 14, fontWeight: 700, cursor: "pointer", color: "var(--eco-blue-text)" }}>
                 📷 Camera
-                <input ref={cameraRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={(e) => e.target.files[0] && analyzeImage(e.target.files[0])} />
+                <input ref={cameraRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={(e) => e.target.files[0] && analyzeImage(e.target.files[0], true)} />
               </label>
-              <label className="eco-btn" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: 14, background: "#f3e5f5", border: "2px solid #ce93d8", borderRadius: 14, fontSize: 14, fontWeight: 700, cursor: "pointer", color: "#6a1b9a" }}>
+              <label className="eco-btn" style={{ display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: 14, background: "var(--eco-tint-purple)", border: "2px solid #ce93d8", borderRadius: 14, fontSize: 14, fontWeight: 700, cursor: "pointer", color: "var(--eco-purple-text)" }}>
                 🖼️ Gallery
                 <input ref={fileRef} type="file" accept="image/*" style={{ display: "none" }} onChange={(e) => e.target.files[0] && analyzeImage(e.target.files[0])} />
               </label>
@@ -784,16 +927,16 @@ export default function App() {
             {preview && <div style={{ marginBottom: 12, borderRadius: 12, overflow: "hidden" }}><img src={preview} alt="preview" style={{ width: "100%", maxHeight: 200, objectFit: "cover" }} /></div>}
 
             <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "8px 0", color: C.gray, fontSize: 12 }}>
-              <div style={{ flex: 1, height: 1, background: "#e0e0e0" }} />or type item name<div style={{ flex: 1, height: 1, background: "#e0e0e0" }} />
+              <div style={{ flex: 1, height: 1, background: "var(--eco-border)" }} />or type item name<div style={{ flex: 1, height: 1, background: "var(--eco-border)" }} />
             </div>
 
             <div style={{ background: C.white, borderRadius: 14, padding: 14, boxShadow: "0 2px 8px rgba(0,0,0,0.06)" }}>
               <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
                 <input value={waste} onChange={(e) => setWaste(e.target.value)} onKeyDown={(e) => e.key === "Enter" && analyzeWaste()}
                   placeholder="e.g. tyre, phone, marigold, plastic bottle..."
-                  style={{ flex: 1, padding: 12, fontSize: 14, borderRadius: 10, border: "1.5px solid #e0e0e0", outline: "none", boxSizing: "border-box" }} />
+                  style={{ flex: 1, padding: 12, fontSize: 14, borderRadius: 10, border: "1.5px solid var(--eco-border)", outline: "none", boxSizing: "border-box" }} />
                 <button onClick={startVoice} title="Voice input"
-                  style={{ padding: "0 14px", background: listening ? "#e53935" : "#f3e5f5", border: "1.5px solid #ce93d8", borderRadius: 10, fontSize: 20, cursor: "pointer", transition: "background 0.2s", animation: listening ? "pulse 0.8s infinite" : "none" }}>
+                  style={{ padding: "0 14px", background: listening ? "#e53935" : "var(--eco-tint-purple)", border: "1.5px solid #ce93d8", borderRadius: 10, fontSize: 20, cursor: "pointer", transition: "background 0.2s", animation: listening ? "pulse 0.8s infinite" : "none" }}>
                   🎤
                 </button>
               </div>
@@ -814,7 +957,10 @@ export default function App() {
                 <div style={{ fontSize: 52, textAlign: "center", marginBottom: 6 }}>{result.emoji}</div>
                 <h2 style={{ margin: "0 0 4px", textAlign: "center", fontSize: 22 }}>{result.category}</h2>
                 {result.item && <p style={{ textAlign: "center", margin: "0 0 8px", opacity: 0.9, fontSize: 13 }}>Identified: <strong>{result.item}</strong></p>}
-                <div style={{ background: "rgba(255,255,255,0.25)", borderRadius: 20, padding: "5px 16px", textAlign: "center", marginBottom: 10, fontWeight: 700 }}>+{result.points} points! 🎉</div>
+                {result.points > 0
+                  ? <div style={{ background: "rgba(255,255,255,0.25)", borderRadius: 20, padding: "5px 16px", textAlign: "center", marginBottom: 10, fontWeight: 700 }}>+{result.points} points! 🎉</div>
+                  : <div style={{ background: "rgba(0,0,0,0.18)", borderRadius: 12, padding: "6px 12px", textAlign: "center", marginBottom: 10, fontWeight: 600, fontSize: 13 }}>{result.pointsMessage || "No points this time"}</div>}
+                {result.points > 0 && result.pointsMessage && <div style={{ background: "rgba(0,0,0,0.18)", borderRadius: 12, padding: "6px 12px", marginBottom: 10, fontWeight: 600, fontSize: 13 }}>{result.pointsMessage}</div>}
                 <div style={{ background: "rgba(0,0,0,0.15)", borderRadius: 10, padding: 10 }}>
                   <p style={{ margin: 0, fontSize: 13 }}>💡 {result.tip}</p>
                 </div>
@@ -833,45 +979,45 @@ export default function App() {
               </div>
             )}
             {result && result.category === "Error" && (
-              <div style={{ background: "#ffebee", borderRadius: 14, padding: 14, marginTop: 12, textAlign: "center" }}>
-                <p style={{ color: "#c62828", margin: 0, fontWeight: 600 }}>❓ Could not classify. Try again!</p>
+              <div style={{ background: "var(--eco-tint-red)", borderRadius: 14, padding: 14, marginTop: 12, textAlign: "center" }}>
+                <p style={{ color: "var(--eco-red-text)", margin: 0, fontWeight: 600 }}>❓ Could not classify. Try again!</p>
               </div>
             )}
 
             {recyclerResult && !recyclerResult.error && (
-              <div style={{ background: "#e3f2fd", borderRadius: 16, padding: 16, marginTop: 14 }}>
-                <h3 style={{ margin: "0 0 10px", color: "#1565c0", fontSize: 16 }}>
+              <div style={{ background: "var(--eco-tint-blue)", borderRadius: 16, padding: 16, marginTop: 14 }}>
+                <h3 style={{ margin: "0 0 10px", color: "var(--eco-blue-text)", fontSize: 16 }}>
                   🏭 Who recycles <span style={{ textTransform: "capitalize" }}>{recyclerResult.item}</span>?
                 </h3>
                 {recyclerResult.usages?.length > 0 && (
                   <div style={{ marginBottom: 12 }}>
-                    <p style={{ margin: "0 0 6px", fontSize: 12, color: "#555", fontWeight: 600 }}>♻️ Can be turned into:</p>
+                    <p style={{ margin: "0 0 6px", fontSize: 12, color: "var(--eco-text-2)", fontWeight: 600 }}>♻️ Can be turned into:</p>
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                       {recyclerResult.usages.map((u, i) => (
-                        <span key={i} style={{ background: "#bbdefb", color: "#1565c0", borderRadius: 20, padding: "3px 10px", fontSize: 12, fontWeight: 600 }}>{u}</span>
+                        <span key={i} style={{ background: "var(--eco-tint-blue-strong)", color: "var(--eco-blue-text)", borderRadius: 20, padding: "3px 10px", fontSize: 12, fontWeight: 600 }}>{u}</span>
                       ))}
                     </div>
                   </div>
                 )}
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {recyclerResult.companies?.map((c, i) => (
-                    <div key={i} style={{ background: "white", borderRadius: 12, padding: "12px 14px", boxShadow: "0 1px 4px rgba(0,0,0,0.06)" }}>
-                      <div style={{ fontWeight: 700, color: "#1565c0", fontSize: 14 }}>🏢 {c.name}</div>
-                      <div style={{ fontSize: 12, color: "#555", marginTop: 2 }}>{c.type}</div>
-                      {c.note && <div style={{ fontSize: 12, color: "#888", marginTop: 3 }}>📌 {c.note}</div>}
+                    <div key={i} style={{ background: C.white, borderRadius: 12, padding: "12px 14px", boxShadow: "0 1px 4px rgba(0,0,0,0.06)" }}>
+                      <div style={{ fontWeight: 700, color: "var(--eco-blue-text)", fontSize: 14 }}>🏢 {c.name}</div>
+                      <div style={{ fontSize: 12, color: "var(--eco-text-2)", marginTop: 2 }}>{c.type}</div>
+                      {c.note && <div style={{ fontSize: 12, color: "var(--eco-text-2)", marginTop: 3 }}>📌 {c.note}</div>}
                     </div>
                   ))}
                 </div>
                 {recyclerResult.tip && (
-                  <div style={{ background: "#fff3e0", borderRadius: 10, padding: 10, marginTop: 10 }}>
-                    <p style={{ margin: 0, fontSize: 13, color: "#e65100" }}>💡 {recyclerResult.tip}</p>
+                  <div style={{ background: "var(--eco-tint-orange)", borderRadius: 10, padding: 10, marginTop: 10 }}>
+                    <p style={{ margin: 0, fontSize: 13, color: "var(--eco-orange-text)" }}>💡 {recyclerResult.tip}</p>
                   </div>
                 )}
               </div>
             )}
             {recyclerResult?.error && (
-              <div style={{ background: "#ffebee", borderRadius: 14, padding: 14, marginTop: 12, textAlign: "center" }}>
-                <p style={{ color: "#c62828", margin: 0, fontWeight: 600 }}>❓ Could not find companies. Try again!</p>
+              <div style={{ background: "var(--eco-tint-red)", borderRadius: 14, padding: 14, marginTop: 12, textAlign: "center" }}>
+                <p style={{ color: "var(--eco-red-text)", margin: 0, fontWeight: 600 }}>❓ Could not find companies. Try again!</p>
               </div>
             )}
           </div>
@@ -884,6 +1030,11 @@ export default function App() {
               <h3 style={{ color: C.dark, margin: 0 }}>📊 My History</h3>
               {history.length > 0 && <span style={{ fontSize: 12, color: C.gray }}>{history.length} items</span>}
             </div>
+            {historyHighlight && (
+              <div className="eco-pop" style={{ background: "var(--eco-tint-orange)", border: "1.5px solid #ffcc80", color: "var(--eco-orange-text)", borderRadius: 12, padding: "10px 12px", marginBottom: 10, fontSize: 13, fontWeight: 600, lineHeight: 1.4 }}>
+                🔁 {historyHighlight.message}
+              </div>
+            )}
             {history.length === 0 ? (
               <div style={{ textAlign: "center", padding: "40px 20px", color: C.gray }}>
                 <div style={{ fontSize: 52, marginBottom: 12 }}>📭</div>
@@ -892,18 +1043,23 @@ export default function App() {
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                {history.map((h, i) => (
-                  <div key={i} style={{ background: C.white, borderRadius: 12, padding: "11px 13px", display: "flex", alignItems: "center", justifyContent: "space-between", boxShadow: "0 1px 4px rgba(0,0,0,0.05)" }}>
+                {history.map((h, i) => {
+                  const isHit = historyHighlight && h.at === historyHighlight.at;
+                  return (
+                  <div key={h.at || i} ref={isHit ? highlightRef : null} className={isHit ? "eco-history-hit" : undefined}
+                    style={{ background: C.white, borderRadius: 12, padding: "11px 13px", display: "flex", alignItems: "center", justifyContent: "space-between", boxShadow: "0 1px 4px rgba(0,0,0,0.05)", border: isHit ? `2px solid ${C.green}` : "2px solid transparent" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
                       <div style={{ width: 42, height: 42, borderRadius: 10, background: `${categoryColors[h.category]}22`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 22 }}>{h.emoji}</div>
                       <div>
                         <div style={{ fontWeight: 700, fontSize: 13, color: C.dark, textTransform: "capitalize" }}>{h.item}</div>
-                        <div style={{ fontSize: 11, color: C.gray }}>{h.category} · {h.time}</div>
+                        <div style={{ fontSize: 11, color: C.gray }}>{h.category} · {h.at ? formatWhen(h.at) : h.time}</div>
+                        {isHit && <div style={{ fontSize: 11, fontWeight: 700, color: C.greenText, marginTop: 2 }}>↑ Scanned before</div>}
                       </div>
                     </div>
-                    <div style={{ background: C.lightGreen, color: C.darkGreen, fontWeight: 800, borderRadius: 20, padding: "3px 10px", fontSize: 12 }}>+{h.points}</div>
+                    <div style={{ background: C.lightGreen, color: C.greenText, fontWeight: 800, borderRadius: 20, padding: "3px 10px", fontSize: 12 }}>+{h.points}</div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -917,7 +1073,7 @@ export default function App() {
               {isAdmin && <div style={{ fontSize: 11, background: "#e65100", color: "white", borderRadius: 10, padding: "3px 8px", fontWeight: 700 }}>👑 Admin Mode</div>}
             </div>
             {isAdmin && (
-              <div style={{ background: "#fff3e0", borderRadius: 10, padding: 8, marginBottom: 10, fontSize: 10, color: "#e65100", lineHeight: 1.6 }}>
+              <div style={{ background: "var(--eco-tint-orange)", borderRadius: 10, padding: 8, marginBottom: 10, fontSize: 10, color: "var(--eco-orange-text)", lineHeight: 1.6 }}>
                 /ban /unban /role /rank /kick /clear /announce /spectate [u] /setpoints [u] [n] /setscanned [u] [n] /dm [u] [msg]
               </div>
             )}
@@ -931,14 +1087,14 @@ export default function App() {
               {messages.map((m) => (
                 <div key={m.id} className="eco-msg" style={{ display: "flex", flexDirection: "column", alignItems: m.system ? "center" : m.user === username ? "flex-end" : "flex-start" }}>
                   {m.system ? (
-                    <div style={{ background: "#f5f5f5", borderRadius: 10, padding: "6px 12px", fontSize: 12, color: C.gray, maxWidth: "90%", textAlign: "center" }}>{m.text}</div>
+                    <div style={{ background: "var(--eco-soft)", borderRadius: 10, padding: "6px 12px", fontSize: 12, color: C.gray, maxWidth: "90%", textAlign: "center" }}>{m.text}</div>
                   ) : (
                     <div style={{ maxWidth: "75%" }}>
                       <div style={{ fontSize: 11, color: C.gray, marginBottom: 3, display: "flex", flexWrap: "wrap", gap: 4, justifyContent: m.user === username ? "flex-end" : "flex-start", alignItems: "center" }}>
                         {m.isAdmin && <span style={{ background: "#e65100", color: "white", borderRadius: 6, padding: "1px 5px", fontWeight: 700, fontSize: 10 }}>👑</span>}
                         <span style={{ fontWeight: 700, color: C.dark }}>{m.user}</span>
-                        {m.level && <span style={{ background: "#e8f5e9", color: C.darkGreen, borderRadius: 6, padding: "1px 5px", fontWeight: 600, fontSize: 10 }}>{m.level}</span>}
-                        {m.role && <span style={{ background: "#ede7f6", color: "#6a1b9a", borderRadius: 6, padding: "1px 5px", fontWeight: 600, fontSize: 10 }}>🎭 {m.role}</span>}
+                        {m.level && <span style={{ background: "var(--eco-tint-green-2)", color: C.greenText, borderRadius: 6, padding: "1px 5px", fontWeight: 600, fontSize: 10 }}>{m.level}</span>}
+                        {m.role && <span style={{ background: "var(--eco-tint-indigo)", color: "var(--eco-purple-text)", borderRadius: 6, padding: "1px 5px", fontWeight: 600, fontSize: 10 }}>🎭 {m.role}</span>}
                         <span>{m.time}</span>
                       </div>
                       <div style={{ background: m.user === username ? C.darkGreen : C.white, color: m.user === username ? "white" : C.dark, borderRadius: m.user === username ? "14px 14px 4px 14px" : "14px 14px 14px 4px", padding: "10px 14px", fontSize: 14, boxShadow: "0 1px 4px rgba(0,0,0,0.08)" }}>
@@ -953,7 +1109,7 @@ export default function App() {
             <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
               <input value={chatInput} onChange={(e) => setChatInput(e.target.value)} onKeyDown={(e) => e.key === "Enter" && sendMessage()}
                 placeholder={isAdmin ? "Type message or /command..." : "Type a message..."}
-                style={{ flex: 1, padding: "12px 14px", fontSize: 14, borderRadius: 12, border: "1.5px solid #e0e0e0", outline: "none" }} />
+                style={{ flex: 1, padding: "12px 14px", fontSize: 14, borderRadius: 12, border: "1.5px solid var(--eco-border)", outline: "none" }} />
               <button onClick={sendMessage} style={{ padding: "0 16px", background: C.darkGreen, color: "white", border: "none", borderRadius: 12, fontSize: 20, cursor: "pointer" }}>➤</button>
             </div>
           </div>
@@ -983,7 +1139,7 @@ export default function App() {
                   const canSpectate = isAdmin && !u.isFake && !u.isAdmin;
                   return (
                     <div key={u.name} className="eco-lb-row" onClick={() => canSpectate && enterSpectator(u.name)}
-                      style={{ background: isMe ? "#e8f5e9" : C.white, borderRadius: 14, padding: "12px 14px", display: "flex", alignItems: "center", gap: 12, border: isMe ? `2px solid ${C.green}` : "2px solid transparent", boxShadow: "0 2px 8px rgba(0,0,0,0.06)", cursor: canSpectate ? "pointer" : "default" }}>
+                      style={{ background: isMe ? "var(--eco-tint-green-2)" : C.white, borderRadius: 14, padding: "12px 14px", display: "flex", alignItems: "center", gap: 12, border: isMe ? `2px solid ${C.green}` : "2px solid transparent", boxShadow: "0 2px 8px rgba(0,0,0,0.06)", cursor: canSpectate ? "pointer" : "default" }}>
                       <div style={{ width: 36, textAlign: "center", fontSize: isTop3 ? 24 : 16, fontWeight: 800, color: isTop3 ? undefined : C.gray }}>
                         {isTop3 ? medals[i] : `#${i + 1}`}
                       </div>
@@ -997,7 +1153,7 @@ export default function App() {
                         <div style={{ fontSize: 11, color: C.gray, marginTop: 2 }}>{u.scanned} items · {u.level}</div>
                       </div>
                       <div style={{ textAlign: "right" }}>
-                        <div style={{ fontWeight: 800, fontSize: 16, color: C.darkGreen }}>⭐ {u.pts}</div>
+                        <div style={{ fontWeight: 800, fontSize: 16, color: C.greenText }}>⭐ {u.pts}</div>
                         {canSpectate && <div style={{ fontSize: 10, color: C.gray }}>👁️ view</div>}
                       </div>
                     </div>
@@ -1043,9 +1199,9 @@ export default function App() {
             <h3 style={{ color: C.dark, marginTop: 0, marginBottom: 4 }}>⭐ Feedback</h3>
             <p style={{ color: C.gray, fontSize: 13, marginTop: 0, marginBottom: 14 }}>Help us improve EcoSchool AI!</p>
             {feedbackSubmitted && (
-              <div style={{ background: "#e8f5e9", border: "1.5px solid #a5d6a7", borderRadius: 12, padding: 14, marginBottom: 14, textAlign: "center" }}>
+              <div style={{ background: "var(--eco-tint-green-2)", border: "1.5px solid #a5d6a7", borderRadius: 12, padding: 14, marginBottom: 14, textAlign: "center" }}>
                 <div style={{ fontSize: 28 }}>🎉</div>
-                <p style={{ margin: "6px 0 0", fontWeight: 700, color: C.darkGreen }}>Thank you! Feedback sent.</p>
+                <p style={{ margin: "6px 0 0", fontWeight: 700, color: C.greenText }}>Thank you! Feedback sent.</p>
               </div>
             )}
             <div style={{ background: C.white, borderRadius: 16, padding: 16, boxShadow: "0 2px 10px rgba(0,0,0,0.07)", marginBottom: 16 }}>
@@ -1058,7 +1214,7 @@ export default function App() {
                 ))}
               </div>
               {feedbackRating > 0 && (
-                <p style={{ textAlign: "center", fontSize: 13, color: C.darkGreen, fontWeight: 600, margin: "0 0 12px" }}>
+                <p style={{ textAlign: "center", fontSize: 13, color: C.greenText, fontWeight: 600, margin: "0 0 12px" }}>
                   {["", "Poor 😞", "Fair 😐", "Good 🙂", "Great 😄", "Excellent 🤩"][feedbackRating]}
                 </p>
               )}
@@ -1066,7 +1222,7 @@ export default function App() {
               <div style={{ display: "flex", flexWrap: "wrap", gap: 7, marginBottom: 14 }}>
                 {["General", "Scanning", "Leaderboard", "Chat", "Performance", "Bug Report"].map((cat) => (
                   <button key={cat} onClick={() => setFeedbackCategory(cat)}
-                    style={{ padding: "6px 12px", borderRadius: 20, border: "1.5px solid", borderColor: feedbackCategory === cat ? C.darkGreen : "#e0e0e0", background: feedbackCategory === cat ? C.darkGreen : C.white, color: feedbackCategory === cat ? "white" : C.gray, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
+                    style={{ padding: "6px 12px", borderRadius: 20, border: "1.5px solid", borderColor: feedbackCategory === cat ? C.darkGreen : "var(--eco-border)", background: feedbackCategory === cat ? C.darkGreen : C.white, color: feedbackCategory === cat ? "white" : C.gray, fontSize: 12, fontWeight: 600, cursor: "pointer" }}>
                     {cat}
                   </button>
                 ))}
@@ -1074,7 +1230,7 @@ export default function App() {
               <p style={{ fontWeight: 700, color: C.dark, margin: "0 0 8px", fontSize: 13 }}>Comments (optional)</p>
               <textarea value={feedbackText} onChange={(e) => setFeedbackText(e.target.value)}
                 placeholder="Tell us what you think..." rows={3}
-                style={{ width: "100%", padding: 12, fontSize: 14, borderRadius: 10, border: "1.5px solid #e0e0e0", outline: "none", boxSizing: "border-box", resize: "none", fontFamily: "inherit", marginBottom: 12 }} />
+                style={{ width: "100%", padding: 12, fontSize: 14, borderRadius: 10, border: "1.5px solid var(--eco-border)", outline: "none", boxSizing: "border-box", resize: "none", fontFamily: "inherit", marginBottom: 12 }} />
               <button onClick={submitFeedback}
                 style={{ width: "100%", padding: 13, background: `linear-gradient(135deg, ${C.darkGreen}, ${C.green})`, color: "white", border: "none", borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: "pointer" }}>
                 Submit Feedback ⭐
@@ -1090,7 +1246,7 @@ export default function App() {
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                         <span style={{ fontWeight: 700, fontSize: 13, color: C.dark }}>{f.user}</span>
-                        <span style={{ fontSize: 10, background: C.lightGreen, color: C.darkGreen, borderRadius: 8, padding: "1px 7px", fontWeight: 600 }}>{f.category}</span>
+                        <span style={{ fontSize: 10, background: C.lightGreen, color: C.greenText, borderRadius: 8, padding: "1px 7px", fontWeight: 600 }}>{f.category}</span>
                       </div>
                       <span style={{ fontSize: 11, color: C.gray }}>{f.time}</span>
                     </div>
@@ -1139,10 +1295,10 @@ export default function App() {
                   {openFaq === i && <p style={{ margin: "10px 0 0", fontSize: 13, color: C.gray, lineHeight: 1.6 }}>{faq.a}</p>}
                 </div>
               ))}
-              <div style={{ background: "#e3f2fd", borderRadius: 14, padding: 14, marginTop: 6, textAlign: "center" }}>
+              <div style={{ background: "var(--eco-tint-blue)", borderRadius: 14, padding: 14, marginTop: 6, textAlign: "center" }}>
                 <div style={{ fontSize: 28, marginBottom: 6 }}>📧</div>
-                <p style={{ margin: "0 0 4px", fontWeight: 700, color: "#1565c0", fontSize: 14 }}>Still need help?</p>
-                <p style={{ margin: 0, fontSize: 13, color: "#1976d2" }}>Contact the admin in Community Chat!</p>
+                <p style={{ margin: "0 0 4px", fontWeight: 700, color: "var(--eco-blue-text)", fontSize: 14 }}>Still need help?</p>
+                <p style={{ margin: 0, fontSize: 13, color: "var(--eco-blue-text)" }}>Contact the admin in Community Chat!</p>
               </div>
             </div>
           );
@@ -1150,7 +1306,7 @@ export default function App() {
       </div>
 
       {/* BOTTOM NAV */}
-      <div style={{ position: "fixed", bottom: 0, left: 0, width: "100%", background: C.white, borderTop: "1px solid #e8e8e8", boxShadow: "0 -4px 16px rgba(0,0,0,0.08)", overflowX: "auto" }}>
+      <div style={{ position: "fixed", bottom: 0, left: 0, width: "100%", background: C.white, borderTop: "1px solid var(--eco-border)", boxShadow: "0 -4px 16px rgba(0,0,0,0.08)", overflowX: "auto" }}>
         <div style={{ display: "flex", padding: "8px 0 10px", minWidth: "max-content", width: "100%" }}>
           {(tabOrder || DEFAULT_TABS).map((id) => ({
               home:        { id: "home",        icon: "🏠", label: "Home" },
