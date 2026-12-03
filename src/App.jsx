@@ -217,7 +217,8 @@ export default function App() {
   const refreshPoints = async (name = username) => {
     if (!name) return;
     try {
-      const d = await (await fetch(`${API}/api/points/${encodeURIComponent(name)}?platform=${PLATFORM}`)).json();
+      const seed = Number(localStorage.getItem(`eco_points_${name}`) || 0);
+      const d = await (await fetch(`${API}/api/points/${encodeURIComponent(name)}?platform=${PLATFORM}&seed=${seed}&scanned=${history.length}`)).json();
       if (typeof d.total === "number") setPoints(d.total);
       setBadges(d.badges || []);
       setAppReward(d.appReward || null);
@@ -516,7 +517,7 @@ export default function App() {
     try {
       const res = await fetch(`${API}/api/classify-waste`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ item: waste, user: username, deviceId: getDeviceId(), platform: PLATFORM }),
+        body: JSON.stringify({ item: waste, user: username, deviceId: getDeviceId(), platform: PLATFORM, seed: points, seedScanned: history.length }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);
@@ -574,7 +575,7 @@ export default function App() {
       setPreview(base64);
       const res = await fetch(`${API}/api/classify-image`, {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: base64, user: username, deviceId: getDeviceId(), platform: PLATFORM, capturedInApp: fromCamera }),
+        body: JSON.stringify({ imageBase64: base64, user: username, deviceId: getDeviceId(), platform: PLATFORM, capturedInApp: fromCamera, seed: points, seedScanned: history.length }),
       });
       const data = await res.json();
       if (data.error) throw new Error(data.error);

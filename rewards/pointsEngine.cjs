@@ -706,10 +706,11 @@ function createPointsEngine(options = {}) {
     (sum, e) => (e.userId === userId && (e.status === 'confirmed' || e.status === 'pending') ? sum + e.points : sum), 0);
 
   /** One-time: carry over points a student already had before the server took over. */
-  function importStartingPoints(userId, pts) {
+  function importStartingPoints(userId, pts, scanned = 0) {
     if (!userId || !(pts > 0)) return false;
     if (!state.users[userId]) registerUser({ userId });
     if (state.ledger.some((e) => e.userId === userId)) return false;
+    state.users[userId].importedScanned = Math.max(0, Math.round(Number(scanned) || 0));
     state.ledger.push({ id: newId('led'), userId, type: 'migration', ref: 'scores.json', points: Math.round(pts), status: 'confirmed', at: now(), availableAt: now() });
     save();
     return true;
@@ -734,7 +735,7 @@ function createPointsEngine(options = {}) {
   function leaderboard() {
     releaseMatured(now());
     const out = {};
-    for (const id of Object.keys(state.users)) out[id] = { points: userTotal(id), scanned: 0, updated: 0 };
+    for (const [id, u] of Object.entries(state.users)) out[id] = { points: userTotal(id), scanned: u.importedScanned || 0, updated: 0 };
     for (const s of state.scans) {
       if (!out[s.userId]) continue;
       if (inHistory(s)) out[s.userId].scanned++;

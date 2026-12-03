@@ -29,3 +29,12 @@ dist-ssr
 # Student points data (server)
 rewards.json
 rewards.json.tmp
+
+# Live server data (students' chat, bans, scores) - never commit
+chat.json
+banned.json
+scores.json
+rewards.json
+
+# Backups
+_backup_before_claude_*/

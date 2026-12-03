@@ -23,11 +23,17 @@ const rewards = createPointsEngine({
     PLAY_STORE_URL: "https://play.google.com/store/apps/details?id=com.ecoschool.ai",
   },
 });
-// One-time carry-over of points students had before the server took over
-try {
-  const old = JSON.parse(fs.readFileSync("scores.json", "utf8"));
-  for (const [user, sc] of Object.entries(old)) rewards.importStartingPoints(user, Number(sc.points) || 0, Number(sc.scanned) || 0);
-} catch {}
+// Render wipes rewards.json on every deploy/restart. When the server has no record for a student,
+// it takes back the points saved on their phone (newest), or else their old scores.json entry.
+// Once the server has a record, these are ignored. (A real database would make this unnecessary.)
+let legacyScores = {};
+try { legacyScores = JSON.parse(fs.readFileSync("scores.json", "utf8")); } catch {}
+const restorePoints = (userId, phonePoints, phoneScanned) => {
+  const old = legacyScores[userId] || {};
+  const pts = Number(phonePoints) > 0 ? Number(phonePoints) : Number(old.points) || 0;
+  const scanned = Number(phoneScanned) > 0 ? Number(phoneScanned) : Number(old.scanned) || 0;
+  rewards.importStartingPoints(userId, pts, scanned);
+};
 
 const cleanPlatform = (p) => (p === "android" || p === "ios" ? p : "web");
 const scoreScan = async (req, { inputType, ai, imageBuffer }) => {
@@ -35,6 +41,7 @@ const scoreScan = async (req, { inputType, ai, imageBuffer }) => {
   if (!user) return null;
   const userId = String(user).slice(0, 40);
   rewards.registerUser({ userId, deviceId });
+  restorePoints(userId, req.body.seed, req.body.seedScanned);
   const scoring = await rewards.processScan({
     userId, deviceId, inputType, ai, imageBuffer,
     capturedInApp: capturedInApp === true, platform: cleanPlatform(platform),
@@ -140,15 +147,29 @@ const SCORES_FILE = "scores.json";
 const readScores = () => { try { return JSON.parse(fs.readFileSync(SCORES_FILE, "utf8")); } catch { return {}; } };
 const writeScores = (data) => fs.writeFileSync(SCORES_FILE, JSON.stringify(data));
 
-app.get("/api/scores", (_req, res) => res.json(rewards.leaderboard()));
-// Old app versions still send their own points here: ignored, the server keeps score now
-app.post("/api/scores", (_req, res) => res.json({ ok: true, ignored: true }));
+app.get("/api/scores", (_req, res) => {
+  const board = {};
+  for (const [u, sc] of Object.entries(legacyScores)) board[u] = { points: Number(sc.points) || 0, scanned: Number(sc.scanned) || 0, updated: sc.updated || 0 };
+  res.json({ ...board, ...rewards.leaderboard() });
+});
+// Old app versions (before the update) send their points here: used only to restore a student
+// the server has no record of, so they still show on the leaderboard until they update
+app.post("/api/scores", (req, res) => {
+  const { user, points, scanned } = req.body || {};
+  if (user) {
+    const userId = String(user).slice(0, 40);
+    rewards.registerUser({ userId });
+    restorePoints(userId, points, scanned);
+  }
+  res.json({ ok: true });
+});
 app.delete("/api/scores", (req, res) => {
   const { keep } = req.query;
   if (!keep || !readAdmins().includes(keep)) return res.status(403).json({ error: "Admins only" });
   rewards.resetPoints(keep);
   const scores = readScores();
   writeScores(scores[keep] ? { [keep]: scores[keep] } : {});
+  legacyScores = scores[keep] ? { [keep]: scores[keep] } : {};
   res.json({ ok: true });
 });
 
@@ -156,6 +177,7 @@ app.delete("/api/scores", (req, res) => {
 app.get("/api/points/:user", (req, res) => {
   const userId = String(req.params.user).slice(0, 40);
   rewards.registerUser({ userId });
+  restorePoints(userId, req.query.seed, req.query.scanned);
   res.json({ ...rewards.getBalance(userId), appReward: rewards.getAppReward(userId, cleanPlatform(req.query.platform)) });
 });
 // Admin /setpoints
